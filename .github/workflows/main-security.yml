@@ -1,0 +1,114 @@
+name: Security review
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the candidate commit
+        id: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select baseline
+        id: baseline
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             git merge-base --is-ancestor "$BASE" HEAD; then
+            echo "sha=$BASE" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Scan secrets without a license key
+        env:
+          BASE: ${{ steps.baseline.outputs.sha }}
+          IMAGE: ghcr.io/gitleaks/gitleaks@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
+        shell: bash
+        run: |
+          args=(--rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo:ro" -w /repo "$IMAGE")
+          range=()
+          if [[ -n "$BASE" ]]; then
+            range+=(--log-opts="$BASE..HEAD")
+          fi
+          docker run "${args[@]}" git --redact --ignore-gitleaks-allow "${range[@]}" .
+          docker run "${args[@]}" dir --redact --ignore-gitleaks-allow .
+
+      - name: Check Git and Docker ignore files
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+
+          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          for entry in filter(None, files):
+              path = Path(os.fsdecode(entry))
+              name = path.name.lower()
+              env = name == ".env" or name.startswith(".env.") or name.endswith(".env")
+              template = name.endswith((".example", ".sample", ".template"))
+              if env and not template:
+                  raise SystemExit(f"Tracked environment file: {str(path)!r}")
+
+          for name in (".env", ".env.local", "dev.env", "dash.env"):
+              if subprocess.run(["git", "check-ignore", "--no-index", "-q", "--", name]).returncode != 0:
+                  raise SystemExit(f".gitignore must exclude {name}")
+
+          # Verify minimum entries for a root Dockerfile and root build context.
+          if Path("Dockerfile").exists():
+              ignore = Path("Dockerfile.dockerignore")
+              if not ignore.exists():
+                  ignore = Path(".dockerignore")
+              if not ignore.is_file():
+                  raise SystemExit("Missing Docker ignore file for the root Dockerfile")
+              entries = {line.strip() for line in ignore.read_text().splitlines()}
+              missing = {".git", ".env", ".env.*", "*.env"} - entries
+              if missing:
+                  raise SystemExit(f"{ignore}: missing {', '.join(sorted(missing))}")
+          PY
+
+      - name: Scan code and destinations
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          BASE: ${{ steps.baseline.outputs.sha }}
+        shell: bash
+        run: |
+          test -f .security/semgrep.yml
+          baseline=()
+          if [[ -n "$BASE" ]]; then
+            baseline+=(--baseline-commit "$BASE")
+          fi
+          report="$RUNNER_TEMP/semgrep-results.json"
+          status=0
+          pipx run semgrep scan --error --strict --disable-nosem --metrics off \
+            --json --output "$report" --config p/default \
+            --config .security/semgrep.yml "${baseline[@]}" . || status=$?
+          if [[ -s "$report" ]]; then
+            jq -r '.results[] | [.check_id, .path, .start.line] | @tsv' "$report"
+            rm -f -- "$report"
+          fi
+          exit "$status"
+
+      - name: Scan vulnerabilities and infrastructure
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: 'false'
+          exit-code: '1'
