@@ -34,7 +34,7 @@ const swaggerUI  = require( "swagger-ui-express" );
 const { swaggerDocs }  = require( "./swagger.js" );
 
 // passing the Routers to middlewares
-app.use("/api-docs", swaggerUI.serve, swaggerUI.setup(swaggerDocs));
+app.use("/api-docs", swaggerUI.serve, swaggerU.setup(swaggerDocs));
 app.use("/api/url", urlRouter);
 app.use("/api/auth", authRouter);
 app.use(getOriginalUrlRouter);
